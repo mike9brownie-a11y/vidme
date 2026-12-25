@@ -1,0 +1,88 @@
+name: Build VIDME APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool libtool-bin pkg-config zip unzip libffi-dev libssl-dev zlib1g-dev
+
+      - name: Install PySide6 deploy tool
+        run: |
+          pip install PySide6==6.11.2
+          SITE=$(python -c "import PySide6, os; print(os.path.dirname(PySide6.__file__))")
+          pip install -r "$SITE/scripts/requirements-android.txt"
+
+      - name: Add libraries, permissions, name and icon
+        run: |
+          python - <<'PY'
+          import os, PySide6
+          path = os.path.join(os.path.dirname(PySide6.__file__),
+                              "scripts/deploy_lib/android/buildozer.py")
+          text = open(path).read()
+
+          def swap(old, new):
+              global text
+              assert old in text, "Deploy tool changed: " + old
+              text = text.replace(old, new, 1)
+
+          swap('"python3,shiboken6,PySide6"',
+               '"python3,shiboken6,PySide6,openssl,certifi,yt-dlp"')
+          swap('self.set_value("app", "p4a.branch", "develop")',
+               'self.set_value("app", "p4a.branch", "develop")\n'
+               '        self.set_value("app", "p4a.commit", "3762c88c56e3443efb8eba2a02a2604b680240fd", raise_warning=False)\n'
+               '        self.set_value("app", "android.accept_sdk_license", "True", raise_warning=False)')
+          swap('permissions = ", ".join(permissions)',
+               'permissions |= {"android.permission.INTERNET", "android.permission.WRITE_EXTERNAL_STORAGE"}\n'
+               '        permissions = ", ".join(permissions)')
+          swap('self.set_value("app", "title", pysidedeploy_config.title)',
+               'self.set_value("app", "title", "VIDME")')
+          swap('self.set_value("app", "icon.filename", pysidedeploy_config.icon)',
+               'self.set_value("app", "icon.filename", str(Path("icon.png").resolve()))')
+          open(path, "w").write(text)
+          PY
+
+      - name: Download Android NDK and Qt wheels
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q android-ndk-r27c-linux.zip
+          BASE=https://download.qt.io/official_releases/QtForPython
+          for pkg in pyside6 shiboken6; do
+            FILE=$(curl -fsSL $BASE/$pkg/ | grep -oiE "$pkg-6\.11\.2-[^\"<>]*cp311-cp311-android_aarch64\.whl" | head -1)
+            curl -fL -o "$FILE" "$BASE/$pkg/$FILE"
+          done
+
+      - name: Build APK
+        run: |
+          yes | pyside6-android-deploy --name vidme \
+            --wheel-pyside="$(ls $RUNNER_TEMP/[Pp]y[Ss]ide6-*.whl)" \
+            --wheel-shiboken="$(ls $RUNNER_TEMP/shiboken6-*.whl)" \
+            --ndk-path="$RUNNER_TEMP/android-ndk-r27c" \
+            --verbose --force --keep-deployment-files
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vidme-apk
+          path: "*.apk"
+          if-no-files-found: error
